@@ -551,6 +551,16 @@ public class OrderServiceImpl  extends SalesManagerEntityServiceImpl<Long, Order
         return orderRepository.findOne(orderId, store.getId());
     }
 
+    @Override
+    public Order lockOrderForUpdate(final Long orderId) throws ServiceException {
+        Validate.notNull(orderId, "Order id cannot be null");
+        Order order = orderRepository.findOneForUpdate(orderId);
+        if (order == null) {
+            throw new ServiceException("Order id " + orderId + " does not exist");
+        }
+        return order;
+    }
+
 
     /** legacy **/
     @Override

@@ -18,6 +18,7 @@ import org.apache.commons.lang3.Validate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.salesmanager.core.business.constants.Constants;
 import com.salesmanager.core.business.exception.ServiceException;
@@ -471,6 +472,7 @@ public class PaymentServiceImpl implements PaymentService {
 	}
 
 	@Override
+	@Transactional
 	public Transaction processRefund(Order order, Customer customer,
 			MerchantStore store, BigDecimal amount)
 			throws ServiceException {
@@ -481,15 +483,53 @@ public class PaymentServiceImpl implements PaymentService {
 		Validate.notNull(amount);
 		Validate.notNull(order);
 		Validate.notNull(order.getOrderTotal());
-		
-		
-		BigDecimal orderTotal = order.getTotal();
-		
-		if(amount.doubleValue()>orderTotal.doubleValue()) {
-			throw new ServiceException("Invalid amount, the refunded amount is greater than the total allowed");
+		Validate.notNull(order.getId());
+
+		if(amount.compareTo(BigDecimal.ZERO) <= 0) {
+			throw new ServiceException("Invalid amount, the refund amount must be greater than zero");
 		}
 
-		
+		//Acquire a database level lock on the order row so concurrent refund
+		//requests for the same order are serialized against each other. Without
+		//this, two refunds submitted at (almost) the same time could each read
+		//the same "amount already refunded" figure, both be approved, and
+		//together exceed what the customer actually paid.
+		orderService.lockOrderForUpdate(order.getId());
+
+		//The amount available for refund can never be derived solely from
+		//order.getTotal(): that field is mutated by this very method (and can be
+		//touched by unrelated order-editing code), so on its own it is not a
+		//trustworthy, independent record of how much money actually came in
+		//versus how much has already been sent back. Instead, recompute both
+		//figures from the authoritative, append-only transaction ledger every
+		//time so that no sequence of refunds -- however many -- can ever add up
+		//to more than what was actually captured for this order.
+		List<Transaction> transactions = transactionService.listTransactions(order);
+
+		BigDecimal amountCaptured = BigDecimal.ZERO;
+		BigDecimal amountAlreadyRefunded = BigDecimal.ZERO;
+
+		for(Transaction t : transactions) {
+			if(t.getAmount() == null || t.getTransactionType() == null) {
+				continue;
+			}
+			if(t.getTransactionType() == TransactionType.CAPTURE
+					|| t.getTransactionType() == TransactionType.AUTHORIZECAPTURE) {
+				amountCaptured = amountCaptured.add(t.getAmount());
+			} else if(t.getTransactionType() == TransactionType.REFUND) {
+				amountAlreadyRefunded = amountAlreadyRefunded.add(t.getAmount());
+			}
+		}
+
+		BigDecimal amountAvailableForRefund = amountCaptured.subtract(amountAlreadyRefunded);
+
+		if(amount.compareTo(amountAvailableForRefund) > 0) {
+			throw new ServiceException("Invalid amount, the refunded amount [" + amount
+					+ "] is greater than the amount available for refund [" + amountAvailableForRefund + "]");
+		}
+
+		BigDecimal orderTotal = order.getTotal();
+
 		String module = order.getPaymentModuleCode();
 		Map<String, IntegrationConfiguration> modules = this.getPaymentModulesConfigured(store);
 		if(modules==null){
@@ -508,10 +548,7 @@ public class PaymentServiceImpl implements PaymentService {
 			throw new ServiceException("Payment module " + paymentModule + " does not exist");
 		}
 		
-		boolean partial = false;
-		if(amount.doubleValue()!=order.getTotal().doubleValue()) {
-			partial = true;
-		}
+		boolean partial = amount.compareTo(amountAvailableForRefund) != 0;
 		
 		IntegrationModule integrationModule = getPaymentMethodByCode(store,module);
 		

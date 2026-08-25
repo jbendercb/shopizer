@@ -417,12 +417,12 @@ public class Stripe3Payment implements PaymentModule {
 			Refund re = Refund.create(params);
 
 			transaction = new Transaction();
-			transaction.setAmount(order.getTotal());
+			transaction.setAmount(amount);
 			transaction.setOrder(order);
 			transaction.setTransactionDate(new Date());
-			transaction.setTransactionType(TransactionType.CAPTURE);
+			transaction.setTransactionType(TransactionType.REFUND);
 			transaction.setPaymentType(PaymentType.CREDITCARD);
-			transaction.getTransactionDetails().put("TRANSACTIONID", transaction.getTransactionDetails().get("TRANSACTIONID"));
+			transaction.getTransactionDetails().put("TRANSACTIONID", re.getId());
 			transaction.getTransactionDetails().put("TRNAPPROVED", re.getReason());
 			transaction.getTransactionDetails().put("TRNORDERNUMBER", re.getId());
 			transaction.getTransactionDetails().put("MESSAGETEXT", null);

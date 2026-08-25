@@ -78,6 +78,18 @@ public interface OrderService extends SalesManagerEntityService<Long, Order> {
 
     Order getOrder(Long id, MerchantStore store);
 
+    /**
+     * Acquires a database-level pessimistic write lock on the order row and returns
+     * the locked entity. Must be invoked within an active transaction; the lock is
+     * held until that transaction commits or rolls back. Used to serialize
+     * concurrent operations (such as refunds) that mutate the order balance so
+     * that they cannot race against each other.
+     * @param orderId
+     * @return the locked Order
+     * @throws ServiceException
+     */
+    Order lockOrderForUpdate(Long orderId) throws ServiceException;
+
     
     /**
      * For finding orders. Mainly used in the administration tool
