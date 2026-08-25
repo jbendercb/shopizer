@@ -77,6 +77,19 @@ public class PaymentServiceImpl implements PaymentService {
 	
 	@Inject
 	private Encryption encryption;
+
+	/*
+	 * Per-order locks used to serialize refund processing for a given order within
+	 * this JVM. This closes the obvious race window where two concurrent refund
+	 * requests for the same order both read the transaction ledger before either
+	 * has persisted its refund, which could otherwise let both pass the refund
+	 * ceiling check and collectively over-refund the order.
+	 */
+	private final Map<Long, Object> refundLocks = new java.util.concurrent.ConcurrentHashMap<Long, Object>();
+
+	private Object getRefundLock(Long orderId) {
+		return refundLocks.computeIfAbsent(orderId, id -> new Object());
+	}
 	
 	@Override
 	public List<IntegrationModule> getPaymentMethods(MerchantStore store) throws ServiceException {
@@ -474,22 +487,33 @@ public class PaymentServiceImpl implements PaymentService {
 	public Transaction processRefund(Order order, Customer customer,
 			MerchantStore store, BigDecimal amount)
 			throws ServiceException {
-		
-		
+
 		Validate.notNull(customer);
 		Validate.notNull(store);
 		Validate.notNull(amount);
 		Validate.notNull(order);
 		Validate.notNull(order.getOrderTotal());
-		
-		
-		BigDecimal orderTotal = order.getTotal();
-		
-		if(amount.doubleValue()>orderTotal.doubleValue()) {
-			throw new ServiceException("Invalid amount, the refunded amount is greater than the total allowed");
+		Validate.notNull(order.getId());
+
+		/*
+		 * Serialize refund processing per order (within this JVM) so that two
+		 * concurrent refund requests for the same order cannot both read the
+		 * transaction ledger, both pass the refund ceiling check below, and
+		 * collectively refund more than was actually paid.
+		 */
+		synchronized (getRefundLock(order.getId())) {
+			return doProcessRefund(order, customer, store, amount);
+		}
+	}
+
+	private Transaction doProcessRefund(Order order, Customer customer,
+			MerchantStore store, BigDecimal amount)
+			throws ServiceException {
+
+		if(amount.compareTo(BigDecimal.ZERO) <= 0) {
+			throw new ServiceException("Invalid amount, the refunded amount must be greater than zero");
 		}
 
-		
 		String module = order.getPaymentModuleCode();
 		Map<String, IntegrationConfiguration> modules = this.getPaymentModulesConfigured(store);
 		if(modules==null){
@@ -508,11 +532,6 @@ public class PaymentServiceImpl implements PaymentService {
 			throw new ServiceException("Payment module " + paymentModule + " does not exist");
 		}
 		
-		boolean partial = false;
-		if(amount.doubleValue()!=order.getTotal().doubleValue()) {
-			partial = true;
-		}
-		
 		IntegrationModule integrationModule = getPaymentMethodByCode(store,module);
 		
 		//get the associated transaction
@@ -521,6 +540,22 @@ public class PaymentServiceImpl implements PaymentService {
 		if(refundable==null) {
 			throw new ServiceException("No refundable transaction for this order");
 		}
+		
+		/*
+		 * Hard ceiling on refunds: an order must never be refunded for more than the
+		 * customer actually paid, no matter how many separate refunds are issued
+		 * against it. Order.total is a mutable running balance that can drift from
+		 * the true payment history, so it is not a safe basis for this guarantee.
+		 * Instead, compute the remaining refundable balance directly from the
+		 * persisted transaction ledger: total captured minus total already refunded.
+		 */
+		BigDecimal remainingRefundable = getRemainingRefundableAmount(order);
+		
+		if(amount.compareTo(remainingRefundable) > 0) {
+			throw new ServiceException("Invalid amount, the refunded amount is greater than the total allowed");
+		}
+		
+		boolean partial = amount.compareTo(remainingRefundable) != 0;
 		
 		Transaction transaction = paymentModule.refund(partial, store, refundable, order, amount, configuration, integrationModule);
 		transaction.setOrder(order);
@@ -539,7 +574,7 @@ public class PaymentServiceImpl implements PaymentService {
         order.getOrderTotal().add(refund);
         
 		//update order total
-		orderTotal = orderTotal.subtract(amount);
+		BigDecimal orderTotal = order.getTotal().subtract(amount);
         
         //update ordertotal refund
         Set<OrderTotal> totals = order.getOrderTotal();
@@ -565,6 +600,39 @@ public class PaymentServiceImpl implements PaymentService {
         orderService.saveOrUpdate(order);
 
 		return transaction;
+	}
+	
+	/**
+	 * Computes the amount of this order that remains eligible for refund, based on
+	 * the persisted transaction ledger rather than the mutable {@code Order.total}
+	 * field. This is the sum of all captured amounts (CAPTURE / AUTHORIZECAPTURE
+	 * transactions) minus the sum of all amounts already refunded (REFUND
+	 * transactions) for this order.
+	 *
+	 * This is the single source of truth used to guarantee that an order can never
+	 * be refunded for more than the customer actually paid, regardless of how many
+	 * separate refund calls are made against it.
+	 */
+	private BigDecimal getRemainingRefundableAmount(Order order) throws ServiceException {
+
+		List<Transaction> history = transactionService.listTransactions(order);
+
+		BigDecimal captured = BigDecimal.ZERO;
+		BigDecimal refunded = BigDecimal.ZERO;
+
+		for(Transaction transaction : history) {
+			if(transaction.getAmount() == null || transaction.getTransactionType() == null) {
+				continue;
+			}
+			if(transaction.getTransactionType() == TransactionType.CAPTURE
+					|| transaction.getTransactionType() == TransactionType.AUTHORIZECAPTURE) {
+				captured = captured.add(transaction.getAmount());
+			} else if(transaction.getTransactionType() == TransactionType.REFUND) {
+				refunded = refunded.add(transaction.getAmount());
+			}
+		}
+
+		return captured.subtract(refunded);
 	}
 	
 	@Override
