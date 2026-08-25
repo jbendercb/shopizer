@@ -77,6 +77,13 @@ public class PaymentServiceImpl implements PaymentService {
 	
 	@Inject
 	private Encryption encryption;
+
+	/**
+	 * Per-order locks used to serialize concurrent refund requests for the same
+	 * order within this JVM, so two requests can never both pass the "amount
+	 * remaining" check before either has persisted its refund transaction.
+	 */
+	private final Map<Long, Object> refundLocks = new java.util.concurrent.ConcurrentHashMap<Long, Object>();
 	
 	@Override
 	public List<IntegrationModule> getPaymentMethods(MerchantStore store) throws ServiceException {
@@ -482,14 +489,10 @@ public class PaymentServiceImpl implements PaymentService {
 		Validate.notNull(order);
 		Validate.notNull(order.getOrderTotal());
 		
-		
-		BigDecimal orderTotal = order.getTotal();
-		
-		if(amount.doubleValue()>orderTotal.doubleValue()) {
-			throw new ServiceException("Invalid amount, the refunded amount is greater than the total allowed");
+		if(amount.compareTo(BigDecimal.ZERO) <= 0) {
+			throw new ServiceException("Invalid amount, the refunded amount must be greater than zero");
 		}
 
-		
 		String module = order.getPaymentModuleCode();
 		Map<String, IntegrationConfiguration> modules = this.getPaymentModulesConfigured(store);
 		if(modules==null){
@@ -508,63 +511,84 @@ public class PaymentServiceImpl implements PaymentService {
 			throw new ServiceException("Payment module " + paymentModule + " does not exist");
 		}
 		
-		boolean partial = false;
-		if(amount.doubleValue()!=order.getTotal().doubleValue()) {
-			partial = true;
-		}
-		
 		IntegrationModule integrationModule = getPaymentMethodByCode(store,module);
 		
-		//get the associated transaction
-		Transaction refundable = transactionService.getRefundableTransaction(order);
+		//serialize refund processing per order id so two concurrent refund
+		//requests for the same order can never both pass the amount-remaining
+		//check below before either one has persisted its refund transaction
+		Object lock = refundLocks.computeIfAbsent(order.getId(), id -> new Object());
+		synchronized(lock) {
 		
-		if(refundable==null) {
-			throw new ServiceException("No refundable transaction for this order");
+			//get the transaction that was actually captured/paid for this order
+			Transaction refundable = transactionService.getRefundableTransaction(order);
+			
+			if(refundable==null) {
+				throw new ServiceException("No refundable transaction for this order");
+			}
+			
+			BigDecimal amountPaid = refundable.getAmount();
+			if(amountPaid==null) {
+				throw new ServiceException("No captured amount associated with order id " + order.getId());
+			}
+			
+			//recompute the amount already refunded from persisted transactions
+			//(the source of truth) instead of trusting the mutable order total,
+			//so the cap holds no matter how many refunds were previously issued
+			BigDecimal alreadyRefunded = BigDecimal.ZERO;
+			for(Transaction t : transactionService.listTransactions(order)) {
+				if(TransactionType.REFUND.name().equals(t.getTransactionType().name()) && t.getAmount()!=null) {
+					alreadyRefunded = alreadyRefunded.add(t.getAmount());
+				}
+			}
+			
+			BigDecimal totalRefundedAfter = alreadyRefunded.add(amount);
+			
+			if(totalRefundedAfter.compareTo(amountPaid) > 0) {
+				throw new ServiceException("Invalid amount, the refunded amount is greater than the total allowed");
+			}
+			
+			boolean partial = totalRefundedAfter.compareTo(amountPaid) < 0;
+			
+			Transaction transaction = paymentModule.refund(partial, store, refundable, order, amount, configuration, integrationModule);
+			transaction.setOrder(order);
+			transactionService.create(transaction);
+			
+	        OrderTotal refund = new OrderTotal();
+	        refund.setModule(Constants.OT_REFUND_MODULE_CODE);
+	        refund.setText(Constants.OT_REFUND_MODULE_CODE);
+	        refund.setTitle(Constants.OT_REFUND_MODULE_CODE);
+	        refund.setOrderTotalCode(Constants.OT_REFUND_MODULE_CODE);
+	        refund.setOrderTotalType(OrderTotalType.REFUND);
+	        refund.setValue(amount);
+	        refund.setSortOrder(100);
+	        refund.setOrder(order);
+	        
+	        order.getOrderTotal().add(refund);
+	        
+			//remaining refundable balance, derived from the same authoritative amounts
+	        BigDecimal orderTotal = amountPaid.subtract(totalRefundedAfter);
+	        
+	        //update ordertotal refund
+	        Set<OrderTotal> totals = order.getOrderTotal();
+	        for(OrderTotal total : totals) {
+	        	if(total.getModule().equals(Constants.OT_TOTAL_MODULE_CODE)) {
+	        		total.setValue(orderTotal);
+	        	}
+	        }
+	
+			order.setTotal(orderTotal);
+			order.setStatus(OrderStatus.REFUNDED);
+			
+			OrderStatusHistory orderHistory = new OrderStatusHistory();
+			orderHistory.setOrder(order);
+			orderHistory.setStatus(OrderStatus.REFUNDED);
+			orderHistory.setDateAdded(new Date());
+	        order.getOrderHistory().add(orderHistory);
+	        
+	        orderService.saveOrUpdate(order);
+	
+			return transaction;
 		}
-		
-		Transaction transaction = paymentModule.refund(partial, store, refundable, order, amount, configuration, integrationModule);
-		transaction.setOrder(order);
-		transactionService.create(transaction);
-		
-        OrderTotal refund = new OrderTotal();
-        refund.setModule(Constants.OT_REFUND_MODULE_CODE);
-        refund.setText(Constants.OT_REFUND_MODULE_CODE);
-        refund.setTitle(Constants.OT_REFUND_MODULE_CODE);
-        refund.setOrderTotalCode(Constants.OT_REFUND_MODULE_CODE);
-        refund.setOrderTotalType(OrderTotalType.REFUND);
-        refund.setValue(amount);
-        refund.setSortOrder(100);
-        refund.setOrder(order);
-        
-        order.getOrderTotal().add(refund);
-        
-		//update order total
-		orderTotal = orderTotal.subtract(amount);
-        
-        //update ordertotal refund
-        Set<OrderTotal> totals = order.getOrderTotal();
-        for(OrderTotal total : totals) {
-        	if(total.getModule().equals(Constants.OT_TOTAL_MODULE_CODE)) {
-        		total.setValue(orderTotal);
-        	}
-        }
-
-		
-
-		order.setTotal(orderTotal);
-		order.setStatus(OrderStatus.REFUNDED);
-		
-		
-		
-		OrderStatusHistory orderHistory = new OrderStatusHistory();
-		orderHistory.setOrder(order);
-		orderHistory.setStatus(OrderStatus.REFUNDED);
-		orderHistory.setDateAdded(new Date());
-        order.getOrderHistory().add(orderHistory);
-        
-        orderService.saveOrUpdate(order);
-
-		return transaction;
 	}
 	
 	@Override
